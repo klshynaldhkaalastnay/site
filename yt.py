@@ -63,6 +63,12 @@ FILE_LOCK = asyncio.Lock()
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
 MAX_CONCURRENT_JOBS = 4
 MAX_QUEUED_JOBS = 4
+# The bot's archive.org account is locked, so no new archive jobs can be started.
+ARCHIVING_LOCKED = True
+ARCHIVING_LOCKED_MESSAGE = (
+    "The bot's archive.org account has unfortunately been locked by the Internet Archive "
+    "due to a copyright complaint, no new archives are able to be made."
+)
 JOB_TIMEOUT_SECONDS = 45 * 60 + 30
 LARGE_JOB_TIMEOUT_SECONDS = 60 * 60 + 3 * 60 + 30
 JOB_RETRY_DELAY_SECONDS = 2 * 60 * 60
@@ -2095,7 +2101,7 @@ async def trigger_workflow(url, trace_id, free_space=False, ignore_existing_item
 
 async def scan_and_dispatch_description_links(parent_video_id, parent_trace_id,
                                                parent_user_id=None, parent_generation=None):
-    if not parent_video_id:
+    if not parent_video_id or ARCHIVING_LOCKED:
         return
     parent_user_id = parent_user_id if parent_user_id is not None else client.user.id
     parent_generation = parent_generation or client.job_generation(parent_user_id)
@@ -2424,6 +2430,17 @@ async def dispatch_archive_tasks(tasks_to_process, user, source, guild_id, free_
             await send_response("The provided URL(s) are excluded from archiving", ephemeral=True)
         return
 
+    if ARCHIVING_LOCKED:
+        # Only answer /archive and !archive, plain links are ignored silently
+        if is_interaction:
+            await send_response(ARCHIVING_LOCKED_MESSAGE)
+        elif from_text_command:
+            try:
+                await source.reply(ARCHIVING_LOCKED_MESSAGE, mention_author=False)
+            except discord.HTTPException as error:
+                logging.warning("Could not send archiving locked notice: %s", error)
+        return
+
     if user.id != OWNER_ID and not is_bot_request:
         current_jobs = client.active_jobs[user.id]
         current_queue = len(client.queued_jobs[user.id])
@@ -2601,6 +2618,22 @@ async def execute_archive_request(
     if (is_bot_request and user_id == client.user.id
             and (url_type in ("Channel", "Playlist") or "list" in parse_qs(urlparse(target_url).query))):
         logging.info("Skipping queued description %s link: %s", url_type, target_url)
+        return
+    # Jobs queued or scheduled for retry before the lock are dropped with the notice.
+    if ARCHIVING_LOCKED:
+        logging.info("Archiving is locked, dropping queued %s request: %s", url_type, target_url)
+        if not is_silent and not batch_id and original_message:
+            try:
+                if getattr(original_message, "author", None) and original_message.author.id == client.user.id:
+                    await original_message.edit(content=ARCHIVING_LOCKED_MESSAGE)
+                else:
+                    await original_message.reply(ARCHIVING_LOCKED_MESSAGE, mention_author=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        if batch_id:
+            await client.update_batch_progress(batch_id, is_success=False)
         return
     generation = client.job_generation(user_id)
     trace_id = trace_id or (client.next_bot_trace_id() if is_bot_request else str(uuid.uuid4())[:8])
