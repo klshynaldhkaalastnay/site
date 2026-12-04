@@ -1879,6 +1879,170 @@ async def check_existing_archive(url):
     return None
 
 
+# --- Video ID search ---
+
+YOUTUBE_VIDEO_ID_RE = re.compile(r'[A-Za-z0-9_-]{11}')
+MAX_SEARCH_IDS = 5
+
+
+def parse_video_id_queries(text):
+    """Return (video_ids, invalid_tokens) from raw IDs or YouTube links"""
+    video_ids, invalid = [], []
+    for token in re.split(r'[\s,]+', text or ""):
+        token = token.strip('<>')
+        if not token:
+            continue
+        video_id = None
+        if YOUTUBE_VIDEO_ID_RE.fullmatch(token):
+            video_id = token
+        else:
+            cleaned = clean_youtube_url(token)
+            candidate = get_video_id(cleaned[0]) if cleaned else None
+            if candidate and YOUTUBE_VIDEO_ID_RE.fullmatch(candidate):
+                video_id = candidate
+        if video_id:
+            if video_id not in video_ids:
+                video_ids.append(video_id)
+        else:
+            invalid.append(token)
+    return video_ids, invalid
+
+
+def short_search_text(value, limit=80):
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    value = " ".join(str(value or "").split())
+    if len(value) > limit:
+        value = value[:limit - 1] + "…"
+    return discord.utils.escape_markdown(value).replace("[", "(").replace("]", ")")
+
+
+async def search_video_id(video_id):
+    """Look a video ID up on archive.org and in this bot's request history"""
+    identifier = f"youtube-{video_id}"
+    result = {"video_id": video_id, "identifier": identifier, "item": None, "dark": False,
+              "lookup_failed": False, "other_items": [], "history": []}
+
+    try:
+        async with client.session.get(f"https://archive.org/metadata/{identifier}") as resp:
+            resp.raise_for_status()
+            data = await resp.json(content_type=None)
+        if data.get("is_dark"):
+            result["dark"] = True
+        elif data.get("metadata"):
+            result["item"] = data["metadata"]
+    except Exception as error:
+        logging.warning("Video search metadata lookup failed for %s: %s", identifier, error)
+        result["lookup_failed"] = True
+
+    # Items uploaded by other tools keep the YouTube link in originalurl.
+    # The index ignores case, so matches are rechecked against the exact ID.
+    params = [("q", f"originalurl:*{video_id}*"), ("fl[]", "identifier"), ("fl[]", "title"),
+              ("fl[]", "originalurl"), ("rows", "25"), ("output", "json")]
+    try:
+        async with client.session.get("https://archive.org/advancedsearch.php", params=params) as resp:
+            resp.raise_for_status()
+            data = await resp.json(content_type=None)
+        for doc in data.get("response", {}).get("docs", []):
+            original = doc.get("originalurl")
+            originals = original if isinstance(original, list) else [original or ""]
+            if doc.get("identifier") != identifier and any(video_id in url for url in originals):
+                result["other_items"].append((doc["identifier"], doc.get("title") or doc["identifier"]))
+    except Exception as error:
+        logging.warning("Video search originalurl lookup failed for %s: %s", video_id, error)
+
+    try:
+        async with aiosqlite.connect(DB_NAME) as db:
+            async with db.execute(
+                "SELECT status, timestamp FROM history WHERE instr(url, ?) > 0 ORDER BY id DESC",
+                (video_id,)
+            ) as cursor:
+                result["history"] = await cursor.fetchall()
+    except Exception as error:
+        logging.warning("Video search history lookup failed for %s: %s", video_id, error)
+
+    return result
+
+
+def format_video_search_result(result):
+    lines = []
+    item = result["item"]
+    details_url = f"https://archive.org/details/{result['identifier']}"
+    if item:
+        title = short_search_text(item.get("title") or result["identifier"])
+        lines.append(f"<:checkmark:1571523283143229551> Archived: [{title}](<{details_url}>)")
+        extra = []
+        if item.get("creator"):
+            extra.append(f"Uploader: {short_search_text(item['creator'], 40)}")
+        if item.get("date"):
+            extra.append(f"Uploaded: {short_search_text(item['date'], 20)}")
+        if item.get("publicdate"):
+            extra.append(f"Archived on: {short_search_text(item['publicdate'], 20)}")
+        if extra:
+            lines.append(" · ".join(extra))
+    elif result["dark"]:
+        lines.append(f"<:warning:1571523051177377885> `{result['identifier']}` exists but has been taken down by the Internet Archive")
+    elif result["lookup_failed"]:
+        lines.append("<:warning:1571523051177377885> archive.org could not be reached, try again later")
+    else:
+        lines.append(f"Not archived as `{result['identifier']}` on archive.org")
+
+    others = result["other_items"]
+    if others:
+        links = ", ".join(
+            f"[{short_search_text(title, 50)}](<https://archive.org/details/{ident}>)"
+            for ident, title in others[:3]
+        )
+        more = f" and {len(others) - 3} more" if len(others) > 3 else ""
+        lines.append(f"Also found in: {links}{more}")
+
+    history = result["history"]
+    if history:
+        status, timestamp = history[0]
+        try:
+            dt = datetime.fromisoformat(str(timestamp))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            when = f"<t:{int(dt.timestamp())}:R>"
+        except ValueError:
+            when = str(timestamp)
+        times = "once" if len(history) == 1 else f"{len(history)} times"
+        lines.append(f"Requested through this bot {times}, last {when} ({status})")
+    else:
+        lines.append("Never requested through this bot")
+
+    value = "\n".join(lines)
+    return value if len(value) <= 1024 else value[:1021] + "..."
+
+
+async def build_video_search_embed(query):
+    """Return (embed, None) for a search, or (None, error_text) for unusable input"""
+    video_ids, invalid = parse_video_id_queries(query)
+    if not video_ids:
+        return None, "Give one or more YouTube video IDs (11 characters, like `dQw4w9WgXcQ`) or video links"
+
+    skipped = video_ids[MAX_SEARCH_IDS:]
+    video_ids = video_ids[:MAX_SEARCH_IDS]
+    results = await asyncio.gather(*(search_video_id(video_id) for video_id in video_ids))
+
+    found_any = any(r["item"] or r["other_items"] for r in results)
+    embed = discord.Embed(
+        title="Video ID Search",
+        color=discord.Color.green() if found_any else discord.Color.light_grey(),
+    )
+    for result in results:
+        embed.add_field(name=result["video_id"], value=format_video_search_result(result), inline=False)
+
+    notes = []
+    if skipped:
+        notes.append(f"Only the first {MAX_SEARCH_IDS} IDs were searched")
+    if invalid:
+        notes.append("Not a video ID or link: " + ", ".join(t[:30] for t in invalid[:5]))
+    if notes:
+        embed.set_footer(text="\n".join(notes))
+    return embed, None
+
+
 def determine_url_type(url):
     parsed = urlparse(url)
     path = parsed.path
@@ -3011,7 +3175,7 @@ async def help_cmd(interaction: discord.Interaction):
     if interaction.user.id == OWNER_ID:
         embed.add_field(
             name="Owner Commands",
-            value="`/restart` - Restart the bot\n`/shutdown` - Save state and stop the hosting workflow without starting another session",
+            value="`/search` - Check whether video IDs or links are archived\n`/restart` - Restart the bot\n`/shutdown` - Save state and stop the hosting workflow without starting another session",
             inline=False
         )
     await interaction.response.send_message(embed=embed, ephemeral=False)
@@ -3457,6 +3621,19 @@ async def howmanyjobs(interaction: discord.Interaction, user: discord.User = Non
         ephemeral=False,
         allowed_mentions=discord.AllowedMentions.none(),
     )
+
+@client.tree.command(name="search", description="Check whether YouTube video IDs are archived on archive.org (BOT OWNER ONLY)")
+@app_commands.describe(video_ids="One or more video IDs or links, separated by spaces or commas (up to 5)")
+async def search_cmd(interaction: discord.Interaction, video_ids: str):
+    if interaction.user.id != OWNER_ID:
+        await interaction.response.send_message("You are not authorized to use this command", ephemeral=True)
+        return
+    await interaction.response.defer()
+    embed, error = await build_video_search_embed(video_ids)
+    if error:
+        await interaction.followup.send(error, ephemeral=True)
+    else:
+        await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
 @client.tree.command(name="leaderboard", description="Show the archive jobs count leaderboard")
 async def leaderboard(interaction: discord.Interaction):
